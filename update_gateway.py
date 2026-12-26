@@ -64,6 +64,23 @@ blocklists: List[Dict[str, str]] = [
         "backup_url2": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/pro.plus-onlydomains.txt",
         "backup_url3": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/pro.plus-onlydomains.txt",
         "priority": 10000
+    },
+    {
+        "name": "Hagezi-DynDNS",
+        "url": "https://hagezi-mirror.dnsbunker.org/wildcard/dyndns-onlydomains.txt",
+        "backup_url1": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/dyndns-onlydomains.txt",
+        "backup_url2": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/dyndns-onlydomains.txt",
+        "backup_url3": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/dyndns-onlydomains.txt",
+        "priority": 20000
+    },
+    {
+        "name": "Hagezi DoH/VPN",
+        "url": "https://hagezi-mirror.dnsbunker.org/wildcard/doh-vpn-proxy-bypass-onlydomains.txt",
+        "backup_url1": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/doh-vpn-proxy-bypass-onlydomains.txt",
+        "backup_url2": "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/wildcard/doh-vpn-proxy-bypass-onlydomains.txt",
+        "backup_url3": "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/doh-vpn-proxy-bypass-onlydomains.txt",
+        "priority": 30000,
+        "location_ids": ["Home-Router"]
     }
 ]
 
@@ -116,6 +133,7 @@ def build_description_with_version(filter_name: str, list_count: int,
     
     return base_description
 
+
 def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: Optional[str], backup_url3: Optional[str], filter_name: str) -> Optional[str]:
     """Fetch blocklist header to extract version using streaming."""
     for fetch_url in [url, backup_url1, backup_url2, backup_url3]:
@@ -147,6 +165,7 @@ def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: O
 def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple:
     """
     Check if a filter needs updating based on version comparison AND policy existence.
+    Reads version from policy description
     Returns: (should_update: bool, current_version: str, reason: str)
     """
     filter_name = filter_config['name']
@@ -197,8 +216,17 @@ def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple
     current_precedence = policy.get('precedence')
     
     if target_precedence is not None and current_precedence != target_precedence:
-        logger.info(f"  ⚠️ Precedence mismatch: {current_precedence} (current) ≠ {target_precedence} (target)")
-        return True, current_version, f"Precedence mismatch ({current_precedence} -> {target_precedence})"
+        occupied = occupied_precedences(cached_rules, exclude_rule_id=policy.get('id'))
+        if target_precedence in occupied:
+            # Target precedence belongs to another rule. Keep this rule where it is
+            # instead of rewriting lists on every run just to fail the policy update.
+            logger.info(
+                f"  ℹ️ Precedence {current_precedence} differs from configured {target_precedence}, "
+                f"but {target_precedence} is already used by another rule; keeping current precedence"
+            )
+        else:
+            logger.info(f"  ⚠️ Precedence mismatch: {current_precedence} (current) ≠ {target_precedence} (target)")
+            return True, current_version, f"Precedence mismatch ({current_precedence} -> {target_precedence})"
     
     logger.info(f"  ⏭️ Version unchanged ({current_version}), skipping update")
     return False, current_version, "Version unchanged"
@@ -297,6 +325,21 @@ def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
     except Exception as e:
         logger.error(f"🚫 Pagination failed for {endpoint} at page {page}: {e}", exc_info=True)
         raise
+
+def get_location_id_by_name(location_name: str) -> Optional[str]:
+    """Get location ID (UUID) by location name."""
+    try:
+        all_locations = get_all_paginated(f"{base_url}/locations")
+        for location in all_locations:
+            if location.get('name') == location_name:
+                return location.get('id')
+        logger.warning(f"⚠️ Location '{location_name}' not found")
+        return None
+    except Exception as e:
+        logger.error(f"🚫 Failed to fetch locations: {e}")
+        return None
+
+
 
 # Async API functions
 async def async_api_request(session: aiohttp.ClientSession, method: str, url: str, 
@@ -511,6 +554,76 @@ async def async_update_policy(session: aiohttp.ClientSession, policy_id: str,
         logger.error(f"🚫 Error updating policy {policy_data['name']}: {e}")
         return False
 
+
+def occupied_precedences(rules: List[Dict], exclude_rule_id: Optional[str] = None) -> set:
+    """Return precedence values already used by Gateway rules, optionally ignoring one rule."""
+    occupied = set()
+    for rule in rules or []:
+        if exclude_rule_id and rule.get('id') == exclude_rule_id:
+            continue
+        precedence = rule.get('precedence')
+        if isinstance(precedence, int):
+            occupied.add(precedence)
+    return occupied
+
+
+def next_free_precedence(desired: int, occupied: set) -> int:
+    """Return desired if unused, otherwise the nearest higher unused precedence."""
+    candidate = desired
+    while candidate in occupied:
+        candidate += 1
+    return candidate
+
+
+def choose_precedence(desired: int, rules: List[Dict], existing_policy: Optional[Dict]) -> int:
+    """Pick a precedence that will not collide with another Gateway rule.
+
+    Existing policies keep their current precedence when the configured value is
+    taken by a different rule. New policies take the nearest free precedence at
+    or above the configured value. Unrelated rules are never moved.
+    """
+    exclude_id = existing_policy.get('id') if existing_policy else None
+    occupied = occupied_precedences(rules, exclude_rule_id=exclude_id)
+    if desired not in occupied:
+        return desired
+
+    if existing_policy is not None and isinstance(existing_policy.get('precedence'), int):
+        current = existing_policy['precedence']
+        logger.warning(
+            f"⚠️ Configured precedence {desired} is already used by another rule; "
+            f"keeping existing precedence {current} for '{existing_policy.get('name')}'"
+        )
+        return current
+
+    chosen = next_free_precedence(desired, occupied)
+    logger.warning(
+        f"⚠️ Configured precedence {desired} is already used by another rule; "
+        f"using free precedence {chosen} for the new policy"
+    )
+    return chosen
+
+
+def is_precedence_conflict(status: Optional[int], data: Optional[Dict]) -> bool:
+    """True when Cloudflare rejected a rule because its precedence is already used."""
+    if status != 409 or not isinstance(data, dict):
+        return False
+    for err in data.get('errors') or []:
+        if err.get('code') == 2011:
+            return True
+        if 'precedence already exists' in str(err.get('message', '')).lower():
+            return True
+    return False
+
+
+def log_rule_precedences(rules: List[Dict]) -> None:
+    """Log rule names and precedences so collisions are visible in workflow logs."""
+    for rule in rules or []:
+        logger.info(
+            f"  📌 Rule '{rule.get('name')}' precedence={rule.get('precedence')} "
+            f"enabled={rule.get('enabled')}"
+        )
+
+
 def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str], 
                              target_domain_count: int, cached_rules: List[Dict],
                              version: Optional[str] = None) -> bool:
@@ -523,7 +636,31 @@ def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str],
         return False
 
     # Build traffic expression
-    expression = " or ".join([f"any(dns.domains[*] in ${lid})" for lid in final_list_ids])
+    location_names = filter_config.get('location_ids', [])
+    if location_names:
+        location_uuids = []
+        for loc_name in location_names:
+            loc_id = get_location_id_by_name(loc_name)
+            if loc_id:
+                location_uuids.append(loc_id)
+        
+        if not location_uuids:
+            # The named location does not exist in this account (this account has
+            # no Gateway locations). Failing here leaves the filter's lists updated
+            # but never attaches a policy. Apply the same block expression without
+            # a location constraint so the policy can be created or updated.
+            logger.warning(
+                f"⚠️ None of the configured locations {location_names} exist; "
+                f"applying '{policy_name}' without a location restriction"
+            )
+            expression = " or ".join([f"any(dns.domains[*] in ${lid})" for lid in final_list_ids])
+        else:
+            location_set = " ".join([f'"{uuid}"' for uuid in location_uuids])
+            location_condition = f'dns.location in {{{location_set}}}'
+            expression = " or ".join([f"(any(dns.domains[*] in ${lid}) and {location_condition})" for lid in final_list_ids])
+    else:
+        expression = " or ".join([f"any(dns.domains[*] in ${lid})" for lid in final_list_ids])
+
     priority = filter_config.get('priority', 99)
     
     # Build description with version info
@@ -546,23 +683,121 @@ def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str],
 
     # Check if policy exists to determine POST or PUT
     existing_policy = next((rule for rule in cached_rules if rule['name'] == policy_name), None)
-    
+    policy_payload["precedence"] = choose_precedence(priority, cached_rules, existing_policy)
+
     if existing_policy:
-        logger.info(f"✍️ Updating existing policy '{policy_name}'...")
-        async def run_update():
-             # Create a new session for this operation
-            async with aiohttp.ClientSession(headers=headers) as session:
-                return await async_update_policy(session, existing_policy['id'], policy_payload)
-        return asyncio.run(run_update())
-    else:
-        logger.info(f"✍️ Creating new policy '{policy_name}'...")
-        # Fallback to sync request for creation as we didn't make an async helper for simple POST rule
+        logger.info(
+            f"✍️ Updating existing policy '{policy_name}' "
+            f"(precedence {policy_payload['precedence']})..."
+        )
+        return _put_policy_avoiding_precedence_conflict(
+            existing_policy, policy_payload, cached_rules
+        )
+
+    logger.info(
+        f"✍️ Creating new policy '{policy_name}' "
+        f"(precedence {policy_payload['precedence']})..."
+    )
+    return _post_policy_avoiding_precedence_conflict(policy_payload, cached_rules)
+
+
+def _refresh_rules(cached_rules: List[Dict]) -> List[Dict]:
+    try:
+        return get_all_paginated(f"{base_url}/rules")
+    except Exception as e:
+        logger.warning(f"⚠️ Could not refresh rules after precedence conflict: {e}")
+        return cached_rules
+
+
+def _put_policy_avoiding_precedence_conflict(existing_policy: Dict, policy_payload: Dict,
+                                            cached_rules: List[Dict]) -> bool:
+    """PUT an existing policy, retrying with a free precedence on HTTP 409 / code 2011."""
+    policy_id = existing_policy['id']
+    attempted = set()
+
+    async def run_update():
+        async with aiohttp.ClientSession(headers=headers) as session:
+            url = f"{base_url}/rules/{policy_id}"
+            return await async_api_request(session, 'PUT', url, policy_payload)
+
+    for _ in range(5):
+        attempted.add(policy_payload["precedence"])
+        try:
+            result = asyncio.run(run_update())
+        except Exception as e:
+            logger.error(f"🚫 Error updating policy {policy_payload['name']}: {e}")
+            return False
+
+        if result['status'] == 200:
+            logger.info(f"🏆 Updated policy: {policy_payload['name']}")
+            return True
+
+        if not is_precedence_conflict(result.get('status'), result.get('data')):
+            logger.error(f"🚫 Failed to update policy {policy_payload['name']}: {result}")
+            return False
+
+        logger.warning(
+            f"⚠️ Precedence {policy_payload['precedence']} conflicted while updating "
+            f"'{policy_payload['name']}'; retrying with a free precedence"
+        )
+        refreshed = _refresh_rules(cached_rules)
+        occupied = occupied_precedences(refreshed, exclude_rule_id=policy_id)
+        occupied.update(attempted)
+        current = existing_policy.get('precedence')
+        if isinstance(current, int) and current not in occupied and current not in attempted:
+            policy_payload["precedence"] = current
+        else:
+            policy_payload["precedence"] = next_free_precedence(policy_payload["precedence"] + 1, occupied)
+        cached_rules = refreshed
+
+    logger.error(f"🚫 Failed to update policy {policy_payload['name']}: precedence conflict persisted")
+    return False
+
+
+def _post_policy_avoiding_precedence_conflict(policy_payload: Dict, cached_rules: List[Dict]) -> bool:
+    """POST a new policy, retrying with a free precedence on HTTP 409 / code 2011."""
+    attempted = set()
+    for _ in range(5):
+        attempted.add(policy_payload["precedence"])
         try:
             response = api_request('POST', f"{base_url}/rules", policy_payload)
-            check_api_response(response, f"creating policy {policy_name}")
-            return True
-        except:
+        except Exception as e:
+            logger.error(f"🚫 Error creating policy {policy_payload['name']}: {e}")
             return False
+
+        if response.status_code == 200:
+            try:
+                data = response.json()
+            except Exception:
+                data = {}
+            if data.get('success', False):
+                logger.info(f"🏆 Created policy: {policy_payload['name']}")
+                return True
+
+        try:
+            data = response.json()
+        except Exception:
+            data = {}
+
+        if not is_precedence_conflict(response.status_code, data):
+            logger.error(
+                f"🚫 Failed to create policy {policy_payload['name']}: "
+                f"{response.status_code} - {response.text}"
+            )
+            return False
+
+        logger.warning(
+            f"⚠️ Precedence {policy_payload['precedence']} conflicted while creating "
+            f"'{policy_payload['name']}'; retrying with a free precedence"
+        )
+        refreshed = _refresh_rules(cached_rules)
+        occupied = occupied_precedences(refreshed)
+        occupied.update(attempted)
+        policy_payload["precedence"] = next_free_precedence(policy_payload["precedence"] + 1, occupied)
+        cached_rules = refreshed
+
+    logger.error(f"🚫 Failed to create policy {policy_payload['name']}: precedence conflict persisted")
+    return False
 
 def process_filter_async(filter_config: Dict, cached_lists: List[Dict], 
                         cached_rules: List[Dict]) -> Dict:
@@ -880,10 +1115,11 @@ if __name__ == "__main__":
     try:
         cached_rules_early = get_all_paginated(f"{base_url}/rules")
         logger.info(f"📋 Fetched {len(cached_rules_early)} rules")
+        log_rule_precedences(cached_rules_early)
     except Exception as e:
         logger.warning(f"⚠️ Could not fetch rules: {e}. Continuing without version checking...")
         cached_rules_early = []
-
+    
     # Load versions from policy descriptions
     cached_versions = load_versions_from_policies(cached_rules_early)
     if cached_versions:
